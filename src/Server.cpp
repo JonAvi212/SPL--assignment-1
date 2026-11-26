@@ -15,7 +15,6 @@ Config Server::readConfig(string configPath) const{
     std::ifstream input(configPath);
     json config;
     input >> config;
-    // All the GPUs have the same block size.
     size_t blockSize = config["block_size"].get<size_t>();
     vector<GPUConfig> gpuConfigs;
     for(auto& gpu: config["gpus"]){
@@ -140,11 +139,11 @@ Server::Server(std::string configPath)
         models.push_back(new Model(cfg.models[i].id, cfg.models[i].embeddingSize));
     }
 
-    if (cfg.policy == "arrival_order") {
+    if (cfg.policy == "arrivalOrder") {
         policy = new ArrivalOrderPolicy();
-    } else if (cfg.policy == "shortest_job") {
+    } else if (cfg.policy == "shortestJob") {
         policy = new ShortestJobPolicy();
-    } else if (cfg.policy == "longest_prefix") {
+    } else if (cfg.policy == "longestPrefix") {
         policy = new LongestPrefixPolicy();
     } else {
         cleanup();
@@ -240,8 +239,21 @@ bool Server::step() {
 
     std::vector<Request*> stillNonSubmitted;
     for (std::size_t i = 0; i < nonSubmittedRequests.size(); ++i) {
-        if (nonSubmittedRequests[i]->getAdmissionCycle() <= currentCycle) {
-            waitingRequests.push_back(nonSubmittedRequests[i]);
+        if (nonSubmittedRequests[i]->getAdmissionCycle() == currentCycle) {
+            Request* req = nonSubmittedRequests[i];
+            bool canEverFit = false;
+            for (std::size_t g = 0; g < gpus.size(); ++g) {
+                if (gpus[g].getBlocksForMemory(req->getMaxNeededMemory()) <= gpus[g].getBlocksNum()) {
+                    canEverFit = true;
+                    break;
+                }
+            }
+            if (!canEverFit) {
+                std::cout << "rejected " << req->getId() << " cycle=" << currentCycle << std::endl;
+                delete req;
+            } else {
+                waitingRequests.push_back(req);
+            }
         } else {
             stillNonSubmitted.push_back(nonSubmittedRequests[i]);
         }
@@ -256,27 +268,63 @@ bool Server::step() {
         for (std::size_t k = 0; k < order.size(); ++k) {
             int idx = order[k];
             Request* req = waitingRequests[idx];
+            std::vector<std::string> cacheable = req->getCacheableTokens();
 
             std::size_t bestGpu = gpus.size();
-            std::size_t bestMatchedTokens = 0;
+            std::size_t bestCachedBlocks = 0;
+            std::size_t bestNeededBlocks = 0;
 
             for (std::size_t g = 0; g < gpus.size(); ++g) {
-                std::size_t neededBlocks = gpus[g].getBlocksForMemory(req->getNeededMemory(gpus[g]));
-                if (gpus[g].availableSlots() >= neededBlocks) {
-                    std::size_t matched = 0;
-                    std::vector<std::string> cacheable = req->getCacheableTokens();
-                    if (!cacheable.empty()) {
-                        matched = gpus[g].findLongestCachedPrefix(
-                            req->getModel().getId(), req->getModel().getEmbeddingSize(), cacheable).matchedTokens;
+                PrefixMatch pm;
+                if (!cacheable.empty()) {
+                    pm = gpus[g].findLongestCachedPrefix(
+                        req->getModel().getId(), req->getModel().getEmbeddingSize(), cacheable);
+                }
+                std::size_t idleCachedCount = 0;
+                for (std::size_t b = 0; b < pm.blockIds.size(); ++b) {
+                    if (gpus[g].isSlotIdle(pm.blockIds[b])) {
+                        idleCachedCount++;
                     }
-                    if (bestGpu == gpus.size() || matched > bestMatchedTokens) {
+                }
+                std::size_t newBlocks = gpus[g].getBlocksForMemory(req->getNeededMemory(gpus[g]));
+                std::size_t totalNeededOnGpu = newBlocks + idleCachedCount;
+
+                if (totalNeededOnGpu <= gpus[g].availableSlots()) {
+                    std::size_t cachedBlocksCount = pm.blockIds.size();
+                    if (bestGpu == gpus.size() ||
+                        cachedBlocksCount > bestCachedBlocks ||
+                        (cachedBlocksCount == bestCachedBlocks && totalNeededOnGpu < bestNeededBlocks)) {
                         bestGpu = g;
-                        bestMatchedTokens = matched;
+                        bestCachedBlocks = cachedBlocksCount;
+                        bestNeededBlocks = totalNeededOnGpu;
                     }
                 }
             }
 
             if (bestGpu < gpus.size()) {
+                if (!cacheable.empty()) {
+                    std::size_t donorGpu = gpus.size();
+                    PrefixMatch longestDonorMatch;
+                    longestDonorMatch.matchedTokens = bestCachedBlocks * (gpus[bestGpu].getBlockSize() / req->getModel().getEmbeddingSize());
+
+                    for (std::size_t g = 0; g < gpus.size(); ++g) {
+                        if (g == bestGpu) {
+                            continue;
+                        }
+                        PrefixMatch pm = gpus[g].findLongestCachedPrefix(
+                            req->getModel().getId(), req->getModel().getEmbeddingSize(), cacheable);
+                        if (pm.blockIds.size() > bestCachedBlocks &&
+                            pm.blockIds.size() > longestDonorMatch.blockIds.size()) {
+                            donorGpu = g;
+                            longestDonorMatch = pm;
+                        }
+                    }
+
+                    if (donorGpu < gpus.size()) {
+                        gpus[bestGpu].copyMemoryFromOtherGPU(gpus[donorGpu], longestDonorMatch.blockIds);
+                    }
+                }
+
                 req->reserveMemory(gpus[bestGpu]);
                 requestGpuMap[req->getId()] = bestGpu;
                 activeRequests.push_back(req);
@@ -298,30 +346,21 @@ bool Server::step() {
         activeRequests[i]->act(gpus[gpuIdx]);
     }
 
-    std::vector<Request*> finishedReqs;
     std::vector<Request*> stillActive;
     for (std::size_t i = 0; i < activeRequests.size(); ++i) {
         if (activeRequests[i]->finished()) {
-            finishedReqs.push_back(activeRequests[i]);
+            Request* req = activeRequests[i];
+            std::size_t gpuIdx = requestGpuMap[req->getId()];
+            std::cout << "finished " << req->getId() << " cycle=" << currentCycle
+                      << " gpu=" << gpuIdx << ": " << req->getOutput() << std::endl;
+            req->deallocateMemory(gpus[gpuIdx]);
+            requestGpuMap.erase(req->getId());
+            delete req;
         } else {
             stillActive.push_back(activeRequests[i]);
         }
     }
     activeRequests = stillActive;
-
-    std::sort(finishedReqs.begin(), finishedReqs.end(),
-              [](const Request* a, const Request* b) {
-                  return a->getId() < b->getId();
-              });
-
-    for (std::size_t i = 0; i < finishedReqs.size(); ++i) {
-        std::size_t gpuIdx = requestGpuMap[finishedReqs[i]->getId()];
-        std::cout << "Request " << finishedReqs[i]->getId() << " finished at cycle " << currentCycle
-                  << ": " << finishedReqs[i]->getOutput() << std::endl;
-        finishedReqs[i]->deallocateMemory(gpus[gpuIdx]);
-        requestGpuMap.erase(finishedReqs[i]->getId());
-        delete finishedReqs[i];
-    }
 
     currentCycle++;
     return !nonSubmittedRequests.empty() || !waitingRequests.empty() || !activeRequests.empty();
@@ -329,4 +368,13 @@ bool Server::step() {
 
 void Server::serve() {
     while (step()) {}
+    std::size_t totalCacheHits = 0;
+    std::size_t totalEvictions = 0;
+    for (std::size_t i = 0; i < gpus.size(); ++i) {
+        totalCacheHits += gpus[i].getCacheHits();
+        totalEvictions += gpus[i].getEvictions();
+    }
+    std::cout << "summary: cycles=" << currentCycle
+              << " cache_hits=" << totalCacheHits
+              << " evictions=" << totalEvictions << std::endl;
 }

@@ -4,7 +4,6 @@
 #include <string>
 #include <cstddef>
 #include <vector>
-#include <map>
 
 struct PrefixMatch {
     std::size_t matchedTokens;
@@ -41,9 +40,12 @@ public:
     void writeToBlock(std::size_t blockId, std::size_t offset, int value);
     PrefixMatch findLongestCachedPrefix(const std::string& modelId, std::size_t embeddingSize,
                                         const std::vector<std::string>& promptTokens) const;
-    std::size_t getBlockSize() const {
-        return blockSize;
-    }
+
+    std::size_t getBlockSize() const { return blockSize; }
+    std::size_t getBlocksNum() const { return blocksNum; }
+    std::size_t getCacheHits() const { return cacheHits; }
+    std::size_t getEvictions() const { return evictions; }
+    bool isSlotIdle(std::size_t slot) const;
 
 private:
     struct BlockMeta {
@@ -53,11 +55,15 @@ private:
         BlockMeta() : modelId(""), prefixTokens(), hasPrefix(false) {}
     };
 
+    bool hasPrefixKey(const std::string& modelId, const std::vector<std::string>& prefixTokens, std::size_t excludeSlot) const;
+
     std::size_t blocksNum;
     std::size_t blockSize;
     std::vector<MemoryBlock*> memory;
     std::size_t reservedSlots;
     std::vector<BlockMeta> blockMeta;
+    std::size_t cacheHits;
+    std::size_t evictions;
 };
 
 #endif

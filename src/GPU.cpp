@@ -9,7 +9,9 @@ GPU::GPU(std::size_t blocksNum, std::size_t blockSize)
       blockSize(blockSize),
       memory(blocksNum, nullptr),
       reservedSlots(0),
-      blockMeta(blocksNum) {}
+      blockMeta(blocksNum),
+      cacheHits(0),
+      evictions(0) {}
 
 GPU::~GPU() {
     for (std::size_t i = 0; i < memory.size(); ++i) {
@@ -23,10 +25,16 @@ GPU::GPU(const GPU& other)
       blockSize(other.blockSize),
       memory(other.blocksNum, nullptr),
       reservedSlots(other.reservedSlots),
-      blockMeta(other.blockMeta) {
+      blockMeta(other.blockMeta),
+      cacheHits(other.cacheHits),
+      evictions(other.evictions) {
     for (std::size_t i = 0; i < other.memory.size(); ++i) {
         if (other.memory[i] != nullptr) {
             memory[i] = other.memory[i]->clone();
+            int refs = other.memory[i]->getRefCount();
+            for (int r = 0; r < refs; ++r) {
+                memory[i]->acquire();
+            }
         }
     }
 }
@@ -43,10 +51,16 @@ GPU& GPU::operator=(const GPU& other) {
     blockSize = other.blockSize;
     reservedSlots = other.reservedSlots;
     blockMeta = other.blockMeta;
+    cacheHits = other.cacheHits;
+    evictions = other.evictions;
     memory.assign(blocksNum, nullptr);
     for (std::size_t i = 0; i < other.memory.size(); ++i) {
         if (other.memory[i] != nullptr) {
             memory[i] = other.memory[i]->clone();
+            int refs = other.memory[i]->getRefCount();
+            for (int r = 0; r < refs; ++r) {
+                memory[i]->acquire();
+            }
         }
     }
     return *this;
@@ -57,10 +71,14 @@ GPU::GPU(GPU&& other)
       blockSize(other.blockSize),
       memory(std::move(other.memory)),
       reservedSlots(other.reservedSlots),
-      blockMeta(std::move(other.blockMeta)) {
+      blockMeta(std::move(other.blockMeta)),
+      cacheHits(other.cacheHits),
+      evictions(other.evictions) {
     other.blocksNum = 0;
     other.blockSize = 0;
     other.reservedSlots = 0;
+    other.cacheHits = 0;
+    other.evictions = 0;
 }
 
 GPU& GPU::operator=(GPU&& other) {
@@ -76,23 +94,41 @@ GPU& GPU::operator=(GPU&& other) {
     memory = std::move(other.memory);
     reservedSlots = other.reservedSlots;
     blockMeta = std::move(other.blockMeta);
+    cacheHits = other.cacheHits;
+    evictions = other.evictions;
     other.blocksNum = 0;
     other.blockSize = 0;
     other.reservedSlots = 0;
+    other.cacheHits = 0;
+    other.evictions = 0;
     return *this;
 }
 
-std::size_t GPU::availableSlots() const {
-    std::size_t activeOrCached = 0;
-    for (std::size_t i = 0; i < memory.size(); ++i) {
-        if (memory[i] != nullptr) {
-            activeOrCached++;
+bool GPU::isSlotIdle(std::size_t slot) const {
+    return slot < memory.size() && memory[slot] != nullptr && memory[slot]->getRefCount() == 0;
+}
+
+bool GPU::hasPrefixKey(const std::string& modelId, const std::vector<std::string>& prefixTokens, std::size_t excludeSlot) const {
+    for (std::size_t s = 0; s < memory.size(); ++s) {
+        if (s != excludeSlot && memory[s] != nullptr && blockMeta[s].hasPrefix &&
+            blockMeta[s].modelId == modelId && blockMeta[s].prefixTokens == prefixTokens) {
+            return true;
         }
     }
-    if (activeOrCached + reservedSlots >= blocksNum) {
+    return false;
+}
+
+std::size_t GPU::availableSlots() const {
+    std::size_t activeBlocks = 0;
+    for (std::size_t i = 0; i < memory.size(); ++i) {
+        if (memory[i] != nullptr && memory[i]->getRefCount() > 0) {
+            activeBlocks++;
+        }
+    }
+    if (activeBlocks + reservedSlots >= blocksNum) {
         return 0;
     }
-    return blocksNum - activeOrCached - reservedSlots;
+    return blocksNum - activeBlocks - reservedSlots;
 }
 
 std::size_t GPU::getBlocksForMemory(std::size_t mem) const {
@@ -133,6 +169,7 @@ std::size_t GPU::allocateBlock(const Request& request) {
         if (memory[i] != nullptr && memory[i]->getRefCount() == 0) {
             delete memory[i];
             memory[i] = nullptr;
+            evictions++;
             request.allocateOneBlock(*this, i);
             blockMeta[i] = BlockMeta();
             return i;
@@ -156,6 +193,9 @@ void GPU::addMemoryBlock(const EmbeddingRequest& request, std::size_t slot) {
 
 void GPU::acquire(std::size_t slot) {
     if (slot < memory.size() && memory[slot] != nullptr) {
+        if (blockMeta[slot].hasPrefix) {
+            cacheHits++;
+        }
         memory[slot]->acquire();
     }
 }
@@ -163,7 +203,7 @@ void GPU::acquire(std::size_t slot) {
 void GPU::release(std::size_t slot) {
     if (slot < memory.size() && memory[slot] != nullptr) {
         IdleAction action = memory[slot]->release();
-        if (action == IdleAction::Destroy) {
+        if (action == IdleAction::Destroy || !blockMeta[slot].hasPrefix) {
             delete memory[slot];
             memory[slot] = nullptr;
             blockMeta[slot] = BlockMeta();
@@ -172,8 +212,30 @@ void GPU::release(std::size_t slot) {
 }
 
 void GPU::copyMemoryFromOtherGPU(const GPU& other, const std::vector<std::size_t>& blocks) {
+    std::vector<bool> protectedSlots(blocksNum, false);
     for (std::size_t i = 0; i < blocks.size(); ++i) {
         std::size_t srcSlot = blocks[i];
+        if (srcSlot < other.memory.size() && other.memory[srcSlot] != nullptr && other.blockMeta[srcSlot].hasPrefix) {
+            for (std::size_t s = 0; s < memory.size(); ++s) {
+                if (memory[s] != nullptr && blockMeta[s].hasPrefix &&
+                    blockMeta[s].modelId == other.blockMeta[srcSlot].modelId &&
+                    blockMeta[s].prefixTokens == other.blockMeta[srcSlot].prefixTokens) {
+                    protectedSlots[s] = true;
+                }
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        std::size_t srcSlot = blocks[i];
+        if (srcSlot >= other.memory.size() || other.memory[srcSlot] == nullptr) {
+            continue;
+        }
+        const BlockMeta& srcMeta = other.blockMeta[srcSlot];
+        if (srcMeta.hasPrefix && hasPrefixKey(srcMeta.modelId, srcMeta.prefixTokens, blocksNum)) {
+            continue;
+        }
+
         std::size_t dstSlot = blocksNum;
         for (std::size_t s = 0; s < memory.size(); ++s) {
             if (memory[s] == nullptr) {
@@ -183,27 +245,33 @@ void GPU::copyMemoryFromOtherGPU(const GPU& other, const std::vector<std::size_t
         }
         if (dstSlot == blocksNum) {
             for (std::size_t s = 0; s < memory.size(); ++s) {
-                if (memory[s] != nullptr && memory[s]->getRefCount() == 0) {
+                if (memory[s] != nullptr && memory[s]->getRefCount() == 0 && !protectedSlots[s]) {
                     delete memory[s];
                     memory[s] = nullptr;
+                    evictions++;
                     dstSlot = s;
                     break;
                 }
             }
         }
-        if (dstSlot < blocksNum && other.memory[srcSlot] != nullptr) {
+        if (dstSlot < blocksNum) {
             memory[dstSlot] = other.memory[srcSlot]->clone();
-            blockMeta[dstSlot] = other.blockMeta[srcSlot];
+            blockMeta[dstSlot] = srcMeta;
+            protectedSlots[dstSlot] = true;
         }
     }
 }
 
 void GPU::assignPrefixToBlock(std::size_t block, const std::vector<std::string>& prefixTokens, const std::string& modelId) {
-    if (block < blockMeta.size()) {
-        blockMeta[block].modelId = modelId;
-        blockMeta[block].prefixTokens = prefixTokens;
-        blockMeta[block].hasPrefix = true;
+    if (block >= blockMeta.size() || memory[block] == nullptr) {
+        return;
     }
+    if (hasPrefixKey(modelId, prefixTokens, block)) {
+        return;
+    }
+    blockMeta[block].modelId = modelId;
+    blockMeta[block].prefixTokens = prefixTokens;
+    blockMeta[block].hasPrefix = true;
 }
 
 int GPU::readFromBlock(std::size_t blockId, std::size_t offset) const {
