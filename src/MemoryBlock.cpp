@@ -1,4 +1,7 @@
 #include "MemoryBlock.h"
+#include <stdexcept>   // אם זורקים std::out_of_range / std::invalid_argument בבדיקת גבולות
+#include <algorithm>   // אם משתמשים ב-std::copy או std::fill
+#include <utility>     // אם משתמשים ב-std::move / std::swap
 
 // ================= MemoryBlock =================
 

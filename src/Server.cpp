@@ -1,8 +1,12 @@
 #include <fstream>
+#include <iostream>
+#include <algorithm>
 #include <stdexcept>
 #include "json.hpp"
 
 #include "Server.h"
+#include "Model.h"
+#include "SchedulingPolicy.h"
 
 using namespace std;
 using json = nlohmann::json;
@@ -55,4 +59,274 @@ Config Server::readConfig(string configPath) const{
     string policy = config["scheduling_policy"].get<string>();
 
     return Config{blockSize, gpuConfigs, modelConfigs, requestConfigs, policy};
+}
+
+void Server::cleanup() {
+    for (std::size_t i = 0; i < activeRequests.size(); ++i) {
+        delete activeRequests[i];
+    }
+    activeRequests.clear();
+
+    for (std::size_t i = 0; i < waitingRequests.size(); ++i) {
+        delete waitingRequests[i];
+    }
+    waitingRequests.clear();
+
+    for (std::size_t i = 0; i < nonSubmittedRequests.size(); ++i) {
+        delete nonSubmittedRequests[i];
+    }
+    nonSubmittedRequests.clear();
+
+    for (std::size_t i = 0; i < models.size(); ++i) {
+        delete models[i];
+    }
+    models.clear();
+
+    delete policy;
+    policy = nullptr;
+}
+
+void Server::copyFrom(const Server& other) {
+    gpus = other.gpus;
+    currentCycle = other.currentCycle;
+    requestGpuMap = other.requestGpuMap;
+
+    for (std::size_t i = 0; i < other.models.size(); ++i) {
+        models.push_back(new Model(*other.models[i]));
+    }
+
+    auto findModel = [this](const std::string& id) -> const Model& {
+        for (std::size_t i = 0; i < models.size(); ++i) {
+            if (models[i]->getId() == id) {
+                return *models[i];
+            }
+        }
+        throw std::invalid_argument("Model not found during copy");
+    };
+
+    for (std::size_t i = 0; i < other.nonSubmittedRequests.size(); ++i) {
+        const Model& m = findModel(other.nonSubmittedRequests[i]->getModel().getId());
+        nonSubmittedRequests.push_back(other.nonSubmittedRequests[i]->clone(m));
+    }
+    for (std::size_t i = 0; i < other.waitingRequests.size(); ++i) {
+        const Model& m = findModel(other.waitingRequests[i]->getModel().getId());
+        waitingRequests.push_back(other.waitingRequests[i]->clone(m));
+    }
+    for (std::size_t i = 0; i < other.activeRequests.size(); ++i) {
+        const Model& m = findModel(other.activeRequests[i]->getModel().getId());
+        activeRequests.push_back(other.activeRequests[i]->clone(m));
+    }
+
+    policy = (other.policy != nullptr) ? other.policy->clone() : nullptr;
+}
+
+Server::Server(std::string configPath)
+    : gpus(),
+      models(),
+      nonSubmittedRequests(),
+      waitingRequests(),
+      activeRequests(),
+      policy(nullptr),
+      currentCycle(0),
+      requestGpuMap() {
+    Config cfg = readConfig(configPath);
+
+    for (std::size_t i = 0; i < cfg.gpus.size(); ++i) {
+        std::size_t numBlocks = cfg.gpus[i].memoryBytes / cfg.blockSize;
+        gpus.push_back(GPU(numBlocks, cfg.blockSize));
+    }
+
+    for (std::size_t i = 0; i < cfg.models.size(); ++i) {
+        models.push_back(new Model(cfg.models[i].id, cfg.models[i].embeddingSize));
+    }
+
+    if (cfg.policy == "arrival_order") {
+        policy = new ArrivalOrderPolicy();
+    } else if (cfg.policy == "shortest_job") {
+        policy = new ShortestJobPolicy();
+    } else if (cfg.policy == "longest_prefix") {
+        policy = new LongestPrefixPolicy();
+    } else {
+        cleanup();
+        throw std::invalid_argument("invalid scheduling policy");
+    }
+
+    for (std::size_t i = 0; i < cfg.requests.size(); ++i) {
+        const RequestConfig& rc = cfg.requests[i];
+        Model* matchedModel = nullptr;
+        for (std::size_t m = 0; m < models.size(); ++m) {
+            if (models[m]->getId() == rc.modelId) {
+                matchedModel = models[m];
+                break;
+            }
+        }
+        if (matchedModel == nullptr) {
+            cleanup();
+            throw std::invalid_argument("unknown model in request");
+        }
+
+        if (rc.type == RequestType::Generative) {
+            nonSubmittedRequests.push_back(
+                new GenerativeRequest(static_cast<int>(rc.id), *matchedModel, rc.admissionCycle,
+                                      rc.prompt, rc.scriptedOutput, rc.maxOutputTokens));
+        } else {
+            nonSubmittedRequests.push_back(
+                new EmbeddingRequest(static_cast<int>(rc.id), *matchedModel, rc.admissionCycle, rc.prompt));
+        }
+    }
+}
+
+Server::~Server() {
+    cleanup();
+}
+
+Server::Server(const Server& other)
+    : gpus(),
+      models(),
+      nonSubmittedRequests(),
+      waitingRequests(),
+      activeRequests(),
+      policy(nullptr),
+      currentCycle(0),
+      requestGpuMap() {
+    copyFrom(other);
+}
+
+Server& Server::operator=(const Server& other) {
+    if (this == &other) {
+        return *this;
+    }
+    cleanup();
+    gpus.clear();
+    requestGpuMap.clear();
+    copyFrom(other);
+    return *this;
+}
+
+Server::Server(Server&& other)
+    : gpus(std::move(other.gpus)),
+      models(std::move(other.models)),
+      nonSubmittedRequests(std::move(other.nonSubmittedRequests)),
+      waitingRequests(std::move(other.waitingRequests)),
+      activeRequests(std::move(other.activeRequests)),
+      policy(other.policy),
+      currentCycle(other.currentCycle),
+      requestGpuMap(std::move(other.requestGpuMap)) {
+    other.policy = nullptr;
+    other.currentCycle = 0;
+}
+
+Server& Server::operator=(Server&& other) {
+    if (this == &other) {
+        return *this;
+    }
+    cleanup();
+    gpus = std::move(other.gpus);
+    models = std::move(other.models);
+    nonSubmittedRequests = std::move(other.nonSubmittedRequests);
+    waitingRequests = std::move(other.waitingRequests);
+    activeRequests = std::move(other.activeRequests);
+    policy = other.policy;
+    currentCycle = other.currentCycle;
+    requestGpuMap = std::move(other.requestGpuMap);
+    other.policy = nullptr;
+    other.currentCycle = 0;
+    return *this;
+}
+bool Server::step() {
+    if (nonSubmittedRequests.empty() && waitingRequests.empty() && activeRequests.empty()) {
+        return false;
+    }
+
+    std::vector<Request*> stillNonSubmitted;
+    for (std::size_t i = 0; i < nonSubmittedRequests.size(); ++i) {
+        if (nonSubmittedRequests[i]->getAdmissionCycle() <= currentCycle) {
+            waitingRequests.push_back(nonSubmittedRequests[i]);
+        } else {
+            stillNonSubmitted.push_back(nonSubmittedRequests[i]);
+        }
+    }
+    nonSubmittedRequests = stillNonSubmitted;
+
+    if (!waitingRequests.empty() && !gpus.empty()) {
+        std::vector<const Request*> eligible(waitingRequests.begin(), waitingRequests.end());
+        std::vector<int> order = policy->choose(eligible, gpus);
+
+        std::vector<bool> admitted(waitingRequests.size(), false);
+        for (std::size_t k = 0; k < order.size(); ++k) {
+            int idx = order[k];
+            Request* req = waitingRequests[idx];
+
+            std::size_t bestGpu = gpus.size();
+            std::size_t bestMatchedTokens = 0;
+
+            for (std::size_t g = 0; g < gpus.size(); ++g) {
+                std::size_t neededBlocks = gpus[g].getBlocksForMemory(req->getNeededMemory(gpus[g]));
+                if (gpus[g].availableSlots() >= neededBlocks) {
+                    std::size_t matched = 0;
+                    std::vector<std::string> cacheable = req->getCacheableTokens();
+                    if (!cacheable.empty()) {
+                        matched = gpus[g].findLongestCachedPrefix(
+                            req->getModel().getId(), req->getModel().getEmbeddingSize(), cacheable).matchedTokens;
+                    }
+                    if (bestGpu == gpus.size() || matched > bestMatchedTokens) {
+                        bestGpu = g;
+                        bestMatchedTokens = matched;
+                    }
+                }
+            }
+
+            if (bestGpu < gpus.size()) {
+                req->reserveMemory(gpus[bestGpu]);
+                requestGpuMap[req->getId()] = bestGpu;
+                activeRequests.push_back(req);
+                admitted[idx] = true;
+            }
+        }
+
+        std::vector<Request*> remainingWaiting;
+        for (std::size_t i = 0; i < waitingRequests.size(); ++i) {
+            if (!admitted[i]) {
+                remainingWaiting.push_back(waitingRequests[i]);
+            }
+        }
+        waitingRequests = remainingWaiting;
+    }
+
+    for (std::size_t i = 0; i < activeRequests.size(); ++i) {
+        std::size_t gpuIdx = requestGpuMap[activeRequests[i]->getId()];
+        activeRequests[i]->act(gpus[gpuIdx]);
+    }
+
+    std::vector<Request*> finishedReqs;
+    std::vector<Request*> stillActive;
+    for (std::size_t i = 0; i < activeRequests.size(); ++i) {
+        if (activeRequests[i]->finished()) {
+            finishedReqs.push_back(activeRequests[i]);
+        } else {
+            stillActive.push_back(activeRequests[i]);
+        }
+    }
+    activeRequests = stillActive;
+
+    std::sort(finishedReqs.begin(), finishedReqs.end(),
+              [](const Request* a, const Request* b) {
+                  return a->getId() < b->getId();
+              });
+
+    for (std::size_t i = 0; i < finishedReqs.size(); ++i) {
+        std::size_t gpuIdx = requestGpuMap[finishedReqs[i]->getId()];
+        std::cout << "Request " << finishedReqs[i]->getId() << " finished at cycle " << currentCycle
+                  << ": " << finishedReqs[i]->getOutput() << std::endl;
+        finishedReqs[i]->deallocateMemory(gpus[gpuIdx]);
+        requestGpuMap.erase(finishedReqs[i]->getId());
+        delete finishedReqs[i];
+    }
+
+    currentCycle++;
+    return !nonSubmittedRequests.empty() || !waitingRequests.empty() || !activeRequests.empty();
+}
+
+void Server::serve() {
+    while (step()) {}
 }

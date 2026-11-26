@@ -1,5 +1,8 @@
 #include <cstdint>
 #include "Model.h"
+#include <cctype>
+#include <sstream>
+#include "GPU.h"
 
 std::uint64_t Model::mixByte(std::uint64_t state, unsigned char byte) const {
     state ^= byte;
@@ -47,4 +50,26 @@ size_t offset) const {
         value ^= value >> 31;
         gpu.writeToBlock(slot, offset + i, static_cast<int>(value % 2001ULL) - 1000);
     }
+}
+
+Model::Model(const std::string& id, std::size_t embeddingSize)
+    : modelId(id), embeddingSize(embeddingSize) {}
+
+std::vector<std::string> Model::tokenizer(std::string text) const {
+    std::vector<std::string> tokens;
+    std::istringstream stream(text);
+    std::string word;
+    while (stream >> word) {
+        std::string cleaned;
+        for (std::size_t i = 0; i < word.size(); ++i) {
+            unsigned char ch = static_cast<unsigned char>(word[i]);
+            if (std::isalnum(ch)) {
+                cleaned.push_back(word[i]);
+            }
+        }
+        if (!cleaned.empty()) {
+            tokens.push_back(cleaned);
+        }
+    }
+    return tokens;
 }
