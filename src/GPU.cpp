@@ -9,6 +9,7 @@ GPU::GPU(std::size_t blocksNum, std::size_t blockSize)
       blockSize(blockSize),
       memory(blocksNum, nullptr),
       reservedSlots(0),
+      requestReservations(),
       blockMeta(blocksNum),
       cacheHits(0),
       evictions(0) {}
@@ -25,6 +26,7 @@ GPU::GPU(const GPU& other)
       blockSize(other.blockSize),
       memory(other.blocksNum, nullptr),
       reservedSlots(other.reservedSlots),
+      requestReservations(other.requestReservations),
       blockMeta(other.blockMeta),
       cacheHits(other.cacheHits),
       evictions(other.evictions) {
@@ -50,6 +52,7 @@ GPU& GPU::operator=(const GPU& other) {
     blocksNum = other.blocksNum;
     blockSize = other.blockSize;
     reservedSlots = other.reservedSlots;
+    requestReservations = other.requestReservations;
     blockMeta = other.blockMeta;
     cacheHits = other.cacheHits;
     evictions = other.evictions;
@@ -71,6 +74,7 @@ GPU::GPU(GPU&& other)
       blockSize(other.blockSize),
       memory(std::move(other.memory)),
       reservedSlots(other.reservedSlots),
+      requestReservations(std::move(other.requestReservations)),
       blockMeta(std::move(other.blockMeta)),
       cacheHits(other.cacheHits),
       evictions(other.evictions) {
@@ -93,6 +97,7 @@ GPU& GPU::operator=(GPU&& other) {
     blockSize = other.blockSize;
     memory = std::move(other.memory);
     reservedSlots = other.reservedSlots;
+    requestReservations = std::move(other.requestReservations);
     blockMeta = std::move(other.blockMeta);
     cacheHits = other.cacheHits;
     evictions = other.evictions;
@@ -139,20 +144,40 @@ std::size_t GPU::getBlocksForMemory(std::size_t mem) const {
 }
 
 void GPU::reserve(std::size_t n, const Request& request) {
-    (void)request;
+    requestReservations[request.getId()] += n;
     reservedSlots += n;
 }
 
 void GPU::unreserve(std::size_t n, const Request& request) {
-    (void)request;
-    if (n >= reservedSlots) {
+    int reqId = request.getId();
+    std::map<int, std::size_t>::iterator it = requestReservations.find(reqId);
+    std::size_t actual = n;
+    if (it != requestReservations.end()) {
+        if (actual > it->second) {
+            actual = it->second;
+        }
+        it->second -= actual;
+        if (it->second == 0) {
+            requestReservations.erase(it);
+        }
+    }
+    if (actual >= reservedSlots) {
         reservedSlots = 0;
     } else {
-        reservedSlots -= n;
+        reservedSlots -= actual;
     }
 }
 
 std::size_t GPU::allocateBlock(const Request& request) {
+    int reqId = request.getId();
+    std::map<int, std::size_t>::iterator it = requestReservations.find(reqId);
+    if (it == requestReservations.end() || it->second == 0) {
+        throw std::runtime_error("Request has no reserved blocks on GPU");
+    }
+    it->second--;
+    if (it->second == 0) {
+        requestReservations.erase(it);
+    }
     if (reservedSlots > 0) {
         reservedSlots--;
     }
@@ -232,7 +257,10 @@ void GPU::copyMemoryFromOtherGPU(const GPU& other, const std::vector<std::size_t
             continue;
         }
         const BlockMeta& srcMeta = other.blockMeta[srcSlot];
-        if (srcMeta.hasPrefix && hasPrefixKey(srcMeta.modelId, srcMeta.prefixTokens, blocksNum)) {
+        if (!srcMeta.hasPrefix) {
+            continue;
+        }
+        if (hasPrefixKey(srcMeta.modelId, srcMeta.prefixTokens, blocksNum)) {
             continue;
         }
 

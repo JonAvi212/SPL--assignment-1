@@ -4,6 +4,7 @@
 #include <string>
 #include <cstddef>
 #include <vector>
+#include <map>
 
 struct PrefixMatch {
     std::size_t matchedTokens;
@@ -61,6 +62,7 @@ private:
     std::size_t blockSize;
     std::vector<MemoryBlock*> memory;
     std::size_t reservedSlots;
+    std::map<int, std::size_t> requestReservations;
     std::vector<BlockMeta> blockMeta;
     std::size_t cacheHits;
     std::size_t evictions;
